@@ -13,6 +13,9 @@ import {
   createAuditTopic // Pour initialiser le topic si nécessaire
 } from './hederaService.js'; // Assurez-vous que le chemin est correct
 import { ContractFunctionParameters } from '@hashgraph/sdk';
+import { initDatabase } from './config/database.js';
+import { Contract } from './models/Contract.js';
+import { AuditLog } from './models/AuditLog.js';
 
 const app = express();
 const port = 3001;
@@ -37,13 +40,18 @@ app.get('/', (req, res) => {
 // Configuration de Multer pour l'upload de fichiers
 const upload = multer({ storage: multer.memoryStorage() });
 
-// Initialisation du topic d'audit au démarrage du serveur (ou via un script d'admin)
+// Initialisation de la base de données et du topic d'audit au démarrage du serveur
 (async () => {
   try {
+    // Initialize SQLite database
+    await initDatabase();
+    console.log("SQLite database initialized.");
+    
+    // Initialize Hedera Audit Topic
     await createAuditTopic();
     console.log("Hedera Audit Topic initialized.");
   } catch (error) {
-    console.error("Failed to initialize Hedera Audit Topic:", error);
+    console.error("Failed to initialize database or Hedera Audit Topic:", error);
   }
 })();
 
@@ -83,34 +91,39 @@ app.post('/api/contracts/form', async (req, res) => {
     });
     const { fileId, transactionId } = await createFileOnHFS(hfsContent, `Contract: ${title}`);
 
-    // 4. Enregistrer l'action dans l'audit trail via HCS
+    // 4. Enregistrer le contrat dans la base de données SQLite
+    const savedContract = await Contract.create({
+      title,
+      description,
+      startDate,
+      endDate,
+      creator: userEmail,
+      status: 'Created',
+      hederaFileId: fileId.toString(),
+      hederaTransactionId: transactionId,
+      contractHash: contractHash,
+      contractType: 'form',
+      parties: parties,
+      obligations: obligations
+    });
+
+    // 5. Enregistrer l'action dans l'audit trail via HCS et base de données
     const auditLog = {
       action: `Created contract "${title}"`,
       userEmail: userEmail,
       timestamp: new Date().toISOString(),
       hederaTransactionId: transactionId,
       contractFileId: fileId.toString(),
-      contractHash: contractHash
+      contractHash: contractHash,
+      contractId: savedContract.id
     };
     await submitAuditLog(auditLog);
+    await AuditLog.create(auditLog);
 
-    // 5. Répondre au frontend
+    // 6. Répondre au frontend
     res.status(201).json({
       message: 'Contract created and recorded on Hedera successfully!',
-      contract: {
-        id: fileId.toString(), // Utiliser l'ID du fichier HFS comme ID du contrat
-        title,
-        parties,
-        description,
-        obligations,
-        startDate,
-        endDate,
-        creator: userEmail,
-        status: 'Created',
-        hederaFileId: fileId.toString(),
-        hederaTransactionId: transactionId,
-        contractHash: contractHash
-      }
+      contract: savedContract
     });
 
   } catch (error) {
@@ -132,6 +145,7 @@ app.post('/api/contracts/file', upload.single('contractFile'), async (req, res) 
     const fileBuffer = file.buffer;
     const fileName = file.originalname;
     const fileHash = hashFile(fileBuffer);
+    const partiesArray = JSON.parse(parties);
 
     // 1. Enregistrer le hash du fichier sur Hedera File Service
     const hfsContent = JSON.stringify({
@@ -139,33 +153,44 @@ app.post('/api/contracts/file', upload.single('contractFile'), async (req, res) 
       fileName: fileName,
       hash: fileHash,
       uploader: userEmail,
-      parties: JSON.parse(parties).map(p => p.email) // Parties vient en string du FormData
+      parties: partiesArray.map(p => p.email) // Parties vient en string du FormData
     });
     const { fileId, transactionId } = await createFileOnHFS(hfsContent, `File Contract: ${fileName}`);
 
-    // 2. Enregistrer l'action dans l'audit trail via HCS
+    // 2. Enregistrer le contrat dans la base de données SQLite
+    const savedContract = await Contract.create({
+      title: `File Contract: ${fileName}`,
+      description: `Contract based on uploaded file: ${fileName}`,
+      startDate: new Date().toISOString().split('T')[0],
+      endDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0], // 1 year from now
+      creator: userEmail,
+      status: 'Created',
+      hederaFileId: fileId.toString(),
+      hederaTransactionId: transactionId,
+      fileHash: fileHash,
+      fileName: fileName,
+      contractType: 'file',
+      parties: partiesArray,
+      obligations: [] // File contracts don't have predefined obligations
+    });
+
+    // 3. Enregistrer l'action dans l'audit trail via HCS et base de données
     const auditLog = {
       action: `Uploaded file contract "${fileName}"`,
       userEmail: userEmail,
       timestamp: new Date().toISOString(),
       hederaTransactionId: transactionId,
       contractFileId: fileId.toString(),
-      fileHash: fileHash
+      fileHash: fileHash,
+      contractId: savedContract.id
     };
     await submitAuditLog(auditLog);
+    await AuditLog.create(auditLog);
 
-    // 3. Répondre au frontend
+    // 4. Répondre au frontend
     res.status(201).json({
       message: 'File contract hash stored on Hedera successfully!',
-      contract: {
-        id: fileId.toString(),
-        fileName: fileName,
-        uploader: userEmail,
-        parties: JSON.parse(parties),
-        hederaFileId: fileId.toString(),
-        hederaTransactionId: transactionId,
-        fileHash: fileHash
-      }
+      contract: savedContract
     });
 
   } catch (error) {
@@ -177,13 +202,125 @@ app.post('/api/contracts/file', upload.single('contractFile'), async (req, res) 
 // --- Route API pour récupérer les logs d'audit ---
 app.get('/api/audit-logs', async (req, res) => {
   try {
-    // Dans un vrai scénario, vous interrogeriez un mirror node ici
-    // Pour l'exemple, nous allons retourner des logs mockés ou ceux stockés en mémoire
-    const logs = await getAuditLogs(process.env.AUDIT_TOPIC_ID); // Ceci nécessitera une implémentation réelle avec un mirror node
-    res.status(200).json(logs);
+    const { user, contract, limit = 50, offset = 0 } = req.query;
+    
+    let logs;
+    if (user) {
+      logs = await AuditLog.findByUser(user, parseInt(limit), parseInt(offset));
+    } else if (contract) {
+      logs = await AuditLog.findByContract(contract, parseInt(limit), parseInt(offset));
+    } else {
+      logs = await AuditLog.findAll(parseInt(limit), parseInt(offset));
+    }
+    
+    res.status(200).json({
+      logs,
+      pagination: {
+        limit: parseInt(limit),
+        offset: parseInt(offset),
+        count: logs.length
+      }
+    });
   } catch (error) {
     console.error('Error fetching audit logs:', error);
     res.status(500).json({ error: 'Failed to fetch audit logs.' });
+  }
+});
+
+// --- Routes API pour les contrats ---
+// Récupérer tous les contrats
+app.get('/api/contracts', async (req, res) => {
+  try {
+    const { creator, party, status, limit = 50, offset = 0 } = req.query;
+    
+    let contracts;
+    if (creator) {
+      contracts = await Contract.findByCreator(creator);
+    } else if (party) {
+      contracts = await Contract.findByParty(party);
+    } else {
+      contracts = await Contract.findAll(parseInt(limit), parseInt(offset));
+    }
+    
+    // Filter by status if provided
+    if (status) {
+      contracts = contracts.filter(contract => contract.status === status);
+    }
+    
+    res.status(200).json({
+      contracts,
+      pagination: {
+        limit: parseInt(limit),
+        offset: parseInt(offset),
+        count: contracts.length
+      }
+    });
+  } catch (error) {
+    console.error('Error fetching contracts:', error);
+    res.status(500).json({ error: 'Failed to fetch contracts.' });
+  }
+});
+
+// Récupérer un contrat par ID
+app.get('/api/contracts/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const contract = await Contract.findById(id);
+    
+    if (!contract) {
+      return res.status(404).json({ error: 'Contract not found.' });
+    }
+    
+    res.status(200).json({ contract });
+  } catch (error) {
+    console.error('Error fetching contract:', error);
+    res.status(500).json({ error: 'Failed to fetch contract.' });
+  }
+});
+
+// Mettre à jour le statut d'un contrat
+app.patch('/api/contracts/:id/status', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+    
+    if (!status) {
+      return res.status(400).json({ error: 'Status is required.' });
+    }
+    
+    const contract = await Contract.updateStatus(id, status);
+    
+    if (!contract) {
+      return res.status(404).json({ error: 'Contract not found.' });
+    }
+    
+    res.status(200).json({ contract });
+  } catch (error) {
+    console.error('Error updating contract status:', error);
+    res.status(500).json({ error: 'Failed to update contract status.' });
+  }
+});
+
+// Signer un contrat (mettre à jour le statut de signature d'une partie)
+app.patch('/api/contracts/:id/sign', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { partyEmail, signed = true } = req.body;
+    
+    if (!partyEmail) {
+      return res.status(400).json({ error: 'Party email is required.' });
+    }
+    
+    const contract = await Contract.updatePartySignature(id, partyEmail, signed);
+    
+    if (!contract) {
+      return res.status(404).json({ error: 'Contract not found.' });
+    }
+    
+    res.status(200).json({ contract });
+  } catch (error) {
+    console.error('Error updating contract signature:', error);
+    res.status(500).json({ error: 'Failed to update contract signature.' });
   }
 });
 
